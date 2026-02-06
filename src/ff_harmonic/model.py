@@ -62,3 +62,11 @@ class FFNetwork(nn.Module):
         for layer in self.layers:
             x = layer(x)
         return x
+
+    def forward_activations(self, x: torch.Tensor) -> list[torch.Tensor]:
+        activations = []
+        h = x
+        for layer in self.layers:
+            h = layer(h)
+            activations.append(h)
+        return activations

@@ -61,44 +61,56 @@ def find_latest_checkpoint(checkpoints_dir: Path) -> Path:
     raise FileNotFoundError(f"No checkpoint found in {checkpoints_dir}")
 
 
-def final_layer_activation(net: FFNetwork, x: torch.Tensor) -> torch.Tensor:
-    h = x
-    for layer in net.layers:
-        h = layer(h)
-    return h
+def all_layer_activations(net: FFNetwork, x: torch.Tensor) -> list[torch.Tensor]:
+    return net.forward_activations(x)
 
 
 def extract_frequency_components(
     activation: torch.Tensor, top_k: int
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int]:
     spec = torch.fft.rfft(activation.detach().cpu(), dim=-1).abs()
     amps, idx = torch.topk(spec, k=min(top_k, spec.numel()), dim=-1)
     bins = idx.float() + 1.0
-    return bins.numpy(), amps.numpy()
+    return bins.numpy(), amps.numpy(), int(activation.numel())
 
 
-def synthesize_audio_from_bins(
-    bins: np.ndarray,
-    amps: np.ndarray,
+def synthesize_audio_from_components(
+    components: list[tuple[np.ndarray, np.ndarray, int]],
     goodness_cfg: GoodnessConfig,
     duration_sec: float,
     sample_rate: int,
 ) -> tuple[np.ndarray, list[float]]:
-    bin_tensor = torch.tensor(bins, dtype=torch.float32)
-    freqs = bin_indices_to_frequencies(bin_tensor, goodness_cfg)
-    freqs = wrap_frequencies_to_audible(freqs, min_hz=80.0, max_hz=1600.0)
-    freqs_hz = freqs.detach().cpu().numpy().astype(np.float64)
     t = np.linspace(0.0, duration_sec, int(sample_rate * duration_sec), endpoint=False)
     sig = np.zeros_like(t, dtype=np.float64)
-    amps = amps.astype(np.float64)
-    amps = amps / max(1e-8, np.max(amps))
-    for i, (f, a) in enumerate(zip(freqs_hz, amps)):
-        phase = (i * np.pi / 7.0) % (2 * np.pi)
-        sig += a * np.sin(2 * np.pi * f * t + phase)
+    all_freqs = []
+    comp_scale = 1.0 / max(1, len(components))
+    idx_offset = 0
+    for bins, amps, act_len in components:
+        if goodness_cfg.frequency_mapping == "linear_bin":
+            latent_sample_rate = 8000.0
+            freqs = torch.tensor(
+                bins * latent_sample_rate / max(1, act_len), dtype=torch.float32
+            )
+        else:
+            bin_tensor = torch.tensor(bins, dtype=torch.float32)
+            freqs = bin_indices_to_frequencies(bin_tensor, goodness_cfg)
+        freqs = wrap_frequencies_to_audible(
+            freqs,
+            min_hz=goodness_cfg.min_frequency_hz,
+            max_hz=goodness_cfg.max_frequency_hz,
+        )
+        freqs_hz = freqs.detach().cpu().numpy().astype(np.float64)
+        all_freqs.extend(freqs_hz.tolist())
+        amps = amps.astype(np.float64)
+        amps = amps / max(1e-8, np.max(amps))
+        for i, (f, a) in enumerate(zip(freqs_hz, amps)):
+            phase = ((i + idx_offset) * np.pi / 7.0) % (2 * np.pi)
+            sig += comp_scale * a * np.sin(2 * np.pi * f * t + phase)
+        idx_offset += len(freqs_hz)
     peak = np.max(np.abs(sig))
     if peak > 0:
         sig = sig / peak * 0.95
-    return sig.astype(np.float32), freqs_hz.tolist()
+    return sig.astype(np.float32), all_freqs
 
 
 def save_wav(path: Path, signal: np.ndarray, sample_rate: int) -> None:
@@ -185,12 +197,15 @@ def main() -> None:
         y_wrong = torch.tensor([rng.choice([c for c in range(10) if c != y])], dtype=torch.long, device=device)
         for kind, lbl in [("good", y_true), ("bad", y_wrong)]:
             x_in = overlay_label(x.unsqueeze(0), lbl)
-            act = final_layer_activation(net, x_in).squeeze(0)
-            goodness = float(compute_goodness(act.unsqueeze(0), net.layers[-1].goodness_cfg).item())
-            bins, amps = extract_frequency_components(act, top_k=args.top_k)
-            audio, freqs_hz = synthesize_audio_from_bins(
-                bins=bins,
-                amps=amps,
+            acts = [a.squeeze(0) for a in all_layer_activations(net, x_in)]
+            layer_goodness = [
+                float(compute_goodness(a.unsqueeze(0), layer.goodness_cfg).item())
+                for a, layer in zip(acts, net.layers)
+            ]
+            goodness = float(sum(layer_goodness))
+            components = [extract_frequency_components(a, top_k=args.top_k) for a in acts]
+            audio, freqs_hz = synthesize_audio_from_components(
+                components=components,
                 goodness_cfg=net.layers[-1].goodness_cfg,
                 duration_sec=args.duration_sec,
                 sample_rate=args.sample_rate,
@@ -207,13 +222,16 @@ def main() -> None:
                 "true_label": int(y),
                 "input_label": int(lbl.item()),
                 "checkpoint": str(ckpt_path),
-                "goodness_final_layer": goodness,
+                "goodness_global": goodness,
+                "goodness_by_layer": layer_goodness,
                 "audio_seconds": float(args.duration_sec),
                 "audio_sample_rate_hz": int(args.sample_rate),
-                "top_k_bins": [float(v) for v in bins.tolist()],
-                "top_k_amplitudes": [float(v) for v in amps.tolist()],
+                "per_layer_top_k_bins": [[float(v) for v in bins.tolist()] for bins, _, _ in components],
+                "per_layer_top_k_amplitudes": [[float(v) for v in amps.tolist()] for _, amps, _ in components],
                 "audio_frequencies_hz": [float(v) for v in freqs_hz],
-                "raw_activation_final_layer": [float(v) for v in act.detach().cpu().tolist()],
+                "raw_activations_by_layer": [
+                    [float(v) for v in a.detach().cpu().tolist()] for a in acts
+                ],
                 "image_file": img.name,
                 "audio_file": wav.name,
             }

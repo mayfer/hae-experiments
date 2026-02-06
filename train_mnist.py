@@ -9,6 +9,7 @@ from torchvision import datasets, transforms
 from tqdm import tqdm
 
 from ff_harmonic.goodness import GoodnessConfig, compute_goodness
+from ff_harmonic.goodness import ff_local_loss, normalize_goodness_pair
 from ff_harmonic.model import FFNetwork, FFTrainConfig
 
 
@@ -39,6 +40,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--threshold", type=float, default=2.0)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--goodness", type=str, default="hybrid")
+    p.add_argument("--goodness-scope", type=str, choices=["local", "global"], default="local")
     p.add_argument("--top-k", type=int, default=24)
     p.add_argument("--normalize-goodness", action="store_true")
     p.add_argument("--target-mean", type=float, default=2.0)
@@ -49,6 +51,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--no-tqdm", action="store_true")
     return p.parse_args()
+
+
+def global_train_step(
+    net: FFNetwork,
+    x_pos: torch.Tensor,
+    x_neg: torch.Tensor,
+    optimizer: torch.optim.Optimizer,
+    cfg: FFTrainConfig,
+) -> tuple[float, float, float]:
+    net.train()
+    acts_pos = net.forward_activations(x_pos)
+    acts_neg = net.forward_activations(x_neg)
+    g_pos = torch.zeros(x_pos.size(0), device=x_pos.device)
+    g_neg = torch.zeros(x_neg.size(0), device=x_neg.device)
+    for layer, a_pos, a_neg in zip(net.layers, acts_pos, acts_neg):
+        g_pos = g_pos + compute_goodness(a_pos, layer.goodness_cfg)
+        g_neg = g_neg + compute_goodness(a_neg, layer.goodness_cfg)
+    if net.layers[0].goodness_cfg.normalize:
+        g_pos, g_neg = normalize_goodness_pair(g_pos, g_neg, net.layers[0].goodness_cfg)
+    loss = ff_local_loss(g_pos, g_neg, cfg.threshold)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    return loss.item(), g_pos.mean().item(), g_neg.mean().item()
 
 
 @torch.no_grad()
@@ -110,6 +136,7 @@ def main() -> None:
     dims = [28 * 28] + args.hidden_dims
     net = FFNetwork(dims=dims, goodness_cfg=goodness_cfg).to(device)
     opts = [torch.optim.Adam(layer.parameters(), lr=ff_cfg.lr) for layer in net.layers]
+    global_opt = torch.optim.Adam(net.parameters(), lr=ff_cfg.lr)
 
     for epoch in range(1, args.epochs + 1):
         running_loss = 0.0
@@ -127,23 +154,29 @@ def main() -> None:
             x_pos = overlay_label(x, y)
             x_neg = overlay_label(x, y_neg)
 
-            h_pos = x_pos
-            h_neg = x_neg
-            layer_losses = []
-            layer_pos = []
-            layer_neg = []
-            for layer, opt in zip(net.layers, opts):
-                loss, g_pos, g_neg = layer.train_step(h_pos, h_neg, opt, ff_cfg)
-                layer_losses.append(loss)
-                layer_pos.append(g_pos)
-                layer_neg.append(g_neg)
-                with torch.no_grad():
-                    h_pos = layer(h_pos).detach()
-                    h_neg = layer(h_neg).detach()
+            if args.goodness_scope == "global":
+                loss, g_pos, g_neg = global_train_step(net, x_pos, x_neg, global_opt, ff_cfg)
+                running_loss += loss
+                running_pos += g_pos
+                running_neg += g_neg
+            else:
+                h_pos = x_pos
+                h_neg = x_neg
+                layer_losses = []
+                layer_pos = []
+                layer_neg = []
+                for layer, opt in zip(net.layers, opts):
+                    loss, g_pos, g_neg = layer.train_step(h_pos, h_neg, opt, ff_cfg)
+                    layer_losses.append(loss)
+                    layer_pos.append(g_pos)
+                    layer_neg.append(g_neg)
+                    with torch.no_grad():
+                        h_pos = layer(h_pos).detach()
+                        h_neg = layer(h_neg).detach()
 
-            running_loss += sum(layer_losses) / len(layer_losses)
-            running_pos += sum(layer_pos) / len(layer_pos)
-            running_neg += sum(layer_neg) / len(layer_neg)
+                running_loss += sum(layer_losses) / len(layer_losses)
+                running_pos += sum(layer_pos) / len(layer_pos)
+                running_neg += sum(layer_neg) / len(layer_neg)
             count += 1
             if not args.no_tqdm:
                 progress.set_postfix(

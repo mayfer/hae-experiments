@@ -20,7 +20,7 @@ class GoodnessConfig:
     normalize: bool = False
     target_mean: float = 2.0
     target_std: float = 1.0
-    frequency_mapping: Literal["linear_bin", "log_octave_just"] = "log_octave_just"
+    frequency_mapping: Literal["linear_bin", "log_octave_just"] = "linear_bin"
     base_frequency_hz: float = 55.0
     just_ratios: tuple[float, ...] = (
         1.0,
@@ -37,8 +37,8 @@ class GoodnessConfig:
         15 / 8,
     )
     wrap_frequencies: bool = True
-    min_frequency_hz: float = 80.0
-    max_frequency_hz: float = 1600.0
+    min_frequency_hz: float = 55.0
+    max_frequency_hz: float = 20000.0
 
 
 def energy_goodness(h: torch.Tensor) -> torch.Tensor:
@@ -68,15 +68,10 @@ def _bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> t
     step_i = step.to(torch.long)
     octave = torch.div(step_i, steps_per_octave, rounding_mode="floor")
     degree = torch.remainder(step_i, steps_per_octave)
-    freqs = cfg.base_frequency_hz * ratios[degree] * torch.pow(
+    return cfg.base_frequency_hz * ratios[degree] * torch.pow(
         torch.tensor(2.0, device=bin_idx.device, dtype=bin_idx.dtype),
         octave.to(bin_idx.dtype),
     )
-    if cfg.wrap_frequencies:
-        freqs = wrap_frequencies_to_audible(
-            freqs, min_hz=cfg.min_frequency_hz, max_hz=cfg.max_frequency_hz
-        )
-    return freqs
 
 
 def bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
@@ -85,8 +80,8 @@ def bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> to
 
 def wrap_frequencies_to_audible(
     freqs_hz: torch.Tensor,
-    min_hz: float = 80.0,
-    max_hz: float = 1600.0,
+    min_hz: float = 55.0,
+    max_hz: float = 20000.0,
 ) -> torch.Tensor:
     wrapped = freqs_hz.clone()
     valid = wrapped > 0
