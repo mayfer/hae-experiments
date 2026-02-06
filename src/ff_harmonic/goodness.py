@@ -20,6 +20,25 @@ class GoodnessConfig:
     normalize: bool = False
     target_mean: float = 2.0
     target_std: float = 1.0
+    frequency_mapping: Literal["linear_bin", "log_octave_just"] = "log_octave_just"
+    base_frequency_hz: float = 55.0
+    just_ratios: tuple[float, ...] = (
+        1.0,
+        16 / 15,
+        9 / 8,
+        6 / 5,
+        5 / 4,
+        4 / 3,
+        45 / 32,
+        3 / 2,
+        8 / 5,
+        5 / 3,
+        9 / 5,
+        15 / 8,
+    )
+    wrap_frequencies: bool = True
+    min_frequency_hz: float = 80.0
+    max_frequency_hz: float = 1600.0
 
 
 def energy_goodness(h: torch.Tensor) -> torch.Tensor:
@@ -38,9 +57,59 @@ def _topk_bins(spec: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return idx.float() + 1.0, amps
 
 
+def _bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    if cfg.frequency_mapping == "linear_bin":
+        return bin_idx
+
+    # Log-octave mapping with exact octave doubling and just-ratio anchors in each octave.
+    ratios = torch.tensor(cfg.just_ratios, device=bin_idx.device, dtype=bin_idx.dtype)
+    steps_per_octave = ratios.numel()
+    step = (bin_idx - 1.0).round().clamp_min(0)
+    step_i = step.to(torch.long)
+    octave = torch.div(step_i, steps_per_octave, rounding_mode="floor")
+    degree = torch.remainder(step_i, steps_per_octave)
+    freqs = cfg.base_frequency_hz * ratios[degree] * torch.pow(
+        torch.tensor(2.0, device=bin_idx.device, dtype=bin_idx.dtype),
+        octave.to(bin_idx.dtype),
+    )
+    if cfg.wrap_frequencies:
+        freqs = wrap_frequencies_to_audible(
+            freqs, min_hz=cfg.min_frequency_hz, max_hz=cfg.max_frequency_hz
+        )
+    return freqs
+
+
+def bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    return _bin_indices_to_frequencies(bin_idx, cfg)
+
+
+def wrap_frequencies_to_audible(
+    freqs_hz: torch.Tensor,
+    min_hz: float = 80.0,
+    max_hz: float = 1600.0,
+) -> torch.Tensor:
+    wrapped = freqs_hz.clone()
+    valid = wrapped > 0
+    low = valid & (wrapped < min_hz)
+    high = valid & (wrapped > max_hz)
+    if low.any():
+        k_low = torch.ceil(torch.log2(min_hz / wrapped[low]))
+        wrapped[low] = wrapped[low] * torch.pow(
+            torch.tensor(2.0, device=wrapped.device, dtype=wrapped.dtype), k_low
+        )
+    if high.any():
+        k_high = torch.ceil(torch.log2(wrapped[high] / max_hz))
+        wrapped[high] = wrapped[high] / torch.pow(
+            torch.tensor(2.0, device=wrapped.device, dtype=wrapped.dtype), k_high
+        )
+    wrapped = torch.clamp(wrapped, min=min_hz, max=max_hz)
+    return wrapped
+
+
 def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
     spec = _spectrum(h)
-    freqs, amps = _topk_bins(spec, cfg.top_k)
+    bins, amps = _topk_bins(spec, cfg.top_k)
+    freqs = _bin_indices_to_frequencies(bins, cfg)
     targets = torch.tensor(cfg.ratio_targets, device=h.device, dtype=h.dtype)
 
     f1 = freqs.unsqueeze(2)
@@ -56,7 +125,8 @@ def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor
 
 def plomp_levelt_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
     spec = _spectrum(h)
-    freqs, amps = _topk_bins(spec, cfg.top_k)
+    bins, amps = _topk_bins(spec, cfg.top_k)
+    freqs = _bin_indices_to_frequencies(bins, cfg)
 
     f1 = freqs.unsqueeze(2)
     f2 = freqs.unsqueeze(1)

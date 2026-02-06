@@ -12,7 +12,12 @@ from PIL import Image
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from ff_harmonic.goodness import GoodnessConfig, compute_goodness
+from ff_harmonic.goodness import (
+    GoodnessConfig,
+    bin_indices_to_frequencies,
+    compute_goodness,
+    wrap_frequencies_to_audible,
+)
 from ff_harmonic.model import FFNetwork, FFTrainConfig
 
 
@@ -105,14 +110,14 @@ def extract_frequency_components(
 def synthesize_audio_from_bins(
     bins: np.ndarray,
     amps: np.ndarray,
-    activation_len: int,
+    goodness_cfg: GoodnessConfig,
     duration_sec: float,
     sample_rate: int,
 ) -> tuple[np.ndarray, list[float]]:
-    # Map latent FFT bins to audible frequencies by assigning a pseudo latent sample rate.
-    latent_sample_rate = 8000.0
-    freqs_hz = (bins * latent_sample_rate / activation_len).astype(np.float64)
-    freqs_hz = np.clip(freqs_hz, 40.0, 4000.0)
+    bin_tensor = torch.tensor(bins, dtype=torch.float32)
+    freqs = bin_indices_to_frequencies(bin_tensor, goodness_cfg)
+    freqs = wrap_frequencies_to_audible(freqs, min_hz=80.0, max_hz=1600.0)
+    freqs_hz = freqs.detach().cpu().numpy().astype(np.float64)
 
     t = np.linspace(0.0, duration_sec, int(sample_rate * duration_sec), endpoint=False)
     signal = np.zeros_like(t, dtype=np.float64)
@@ -182,7 +187,7 @@ def export_examples(
             audio, freqs_hz = synthesize_audio_from_bins(
                 bins=bins,
                 amps=amps,
-                activation_len=act.numel(),
+                goodness_cfg=net.layers[-1].goodness_cfg,
                 duration_sec=duration_sec,
                 sample_rate=sample_rate,
             )
@@ -252,4 +257,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
