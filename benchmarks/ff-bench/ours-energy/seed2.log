@@ -1,0 +1,10 @@
+[epoch=1] loss=0.8497 g_pos=2.7696 g_neg=1.2304 test_acc=94.20%
+[epoch=2] loss=0.7100 g_pos=2.9133 g_neg=1.0867 test_acc=95.66%
+[epoch=3] loss=0.6930 g_pos=2.9309 g_neg=1.0691 test_acc=96.30%
+[epoch=4] loss=0.6845 g_pos=2.9398 g_neg=1.0602 test_acc=96.14%
+[epoch=5] loss=0.6797 g_pos=2.9448 g_neg=1.0552 test_acc=96.45%
+[epoch=6] loss=0.6757 g_pos=2.9489 g_neg=1.0511 test_acc=96.04%
+[epoch=7] loss=0.6719 g_pos=2.9528 g_neg=1.0472 test_acc=96.63%
+[epoch=8] loss=0.6695 g_pos=2.9554 g_neg=1.0446 test_acc=96.69%
+[epoch=9] loss=0.6672 g_pos=2.9577 g_neg=1.0423 test_acc=96.72%
+[epoch=10] loss=0.6659 g_pos=2.9591 g_neg=1.0409 test_acc=96.40%

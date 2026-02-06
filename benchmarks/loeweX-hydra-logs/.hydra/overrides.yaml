@@ -1,0 +1,5 @@
+- device=cpu
+- seed=5
+- training.epochs=10
+- training.final_test=true
+- training.val_idx=-1

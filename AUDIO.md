@@ -1,0 +1,1 @@
+uv run export_audio_from_checkpoint.py     --run-dir final_output/overnight_run_01     --checkpoint latest     --output-dir final_output/overnight_run_01/audio_from_checkpoint     --n-examples 10     --duration-sec 3.0     --sample-rate 44100     --device auto

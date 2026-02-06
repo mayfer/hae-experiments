@@ -1,0 +1,46 @@
+seed: 2
+device: cpu
+input:
+  path: datasets
+  batch_size: 100
+model:
+  peer_normalization: 0.03
+  momentum: 0.9
+  hidden_dim: 1000
+  num_layers: 3
+training:
+  epochs: 10
+  learning_rate: 0.001
+  weight_decay: 0.0003
+  momentum: 0.9
+  downstream_learning_rate: 0.01
+  downstream_weight_decay: 0.003
+  val_idx: -1
+  final_test: true
+
+FF_model(
+  (model): ModuleList(
+    (0): Linear(in_features=784, out_features=1000, bias=True)
+    (1-2): 2 x Linear(in_features=1000, out_features=1000, bias=True)
+  )
+  (ff_loss): BCEWithLogitsLoss()
+  (linear_classifier): Sequential(
+    (0): Linear(in_features=2000, out_features=10, bias=False)
+  )
+  (classification_loss): CrossEntropyLoss()
+) 
+
+Epoch 0 	train 	 	Time: 0:00:05.531361 	Loss: 135.8760 	Peer Normalization: 0.5714 	loss_layer_0: 19.5510 	ff_accuracy_layer_0: 0.7739 	loss_layer_1: 49.0200 	ff_accuracy_layer_1: 0.7482 	loss_layer_2: 66.6469 	ff_accuracy_layer_2: 0.7238 	classification_loss: 0.6409 	classification_accuracy: 0.8306 	
+Epoch 1 	train 	 	Time: 0:00:04.347751 	Loss: 30.4450 	Peer Normalization: 0.5164 	loss_layer_0: 6.1734 	ff_accuracy_layer_0: 0.8743 	loss_layer_1: 9.6404 	ff_accuracy_layer_1: 0.9024 	loss_layer_2: 14.3502 	ff_accuracy_layer_2: 0.8921 	classification_loss: 0.2655 	classification_accuracy: 0.9222 	
+Epoch 2 	train 	 	Time: 0:00:04.360655 	Loss: 18.5335 	Peer Normalization: 0.5332 	loss_layer_0: 4.6610 	ff_accuracy_layer_0: 0.9025 	loss_layer_1: 5.8787 	ff_accuracy_layer_1: 0.9326 	loss_layer_2: 7.7425 	ff_accuracy_layer_2: 0.9296 	classification_loss: 0.2353 	classification_accuracy: 0.9333 	
+Epoch 3 	train 	 	Time: 0:00:04.343437 	Loss: 14.1001 	Peer Normalization: 0.4956 	loss_layer_0: 3.4501 	ff_accuracy_layer_0: 0.9210 	loss_layer_1: 4.3500 	ff_accuracy_layer_1: 0.9481 	loss_layer_2: 6.1075 	ff_accuracy_layer_2: 0.9405 	classification_loss: 0.1776 	classification_accuracy: 0.9482 	
+Epoch 4 	train 	 	Time: 0:00:04.336952 	Loss: 11.6379 	Peer Normalization: 0.4794 	loss_layer_0: 3.1189 	ff_accuracy_layer_0: 0.9273 	loss_layer_1: 3.4794 	ff_accuracy_layer_1: 0.9563 	loss_layer_2: 4.8678 	ff_accuracy_layer_2: 0.9487 	classification_loss: 0.1574 	classification_accuracy: 0.9543 	
+Epoch 5 	train 	 	Time: 0:00:04.313729 	Loss: 10.3038 	Peer Normalization: 0.4851 	loss_layer_0: 3.2609 	ff_accuracy_layer_0: 0.9294 	loss_layer_1: 2.7937 	ff_accuracy_layer_1: 0.9618 	loss_layer_2: 4.1077 	ff_accuracy_layer_2: 0.9548 	classification_loss: 0.1270 	classification_accuracy: 0.9611 	
+Epoch 6 	train 	 	Time: 0:00:04.366235 	Loss: 9.3551 	Peer Normalization: 0.4734 	loss_layer_0: 2.7161 	ff_accuracy_layer_0: 0.9381 	loss_layer_1: 2.6170 	ff_accuracy_layer_1: 0.9655 	loss_layer_2: 3.8952 	ff_accuracy_layer_2: 0.9581 	classification_loss: 0.1125 	classification_accuracy: 0.9655 	
+Epoch 7 	train 	 	Time: 0:00:04.325144 	Loss: 6.3315 	Peer Normalization: 0.4934 	loss_layer_0: 1.7767 	ff_accuracy_layer_0: 0.9525 	loss_layer_1: 1.6255 	ff_accuracy_layer_1: 0.9737 	loss_layer_2: 2.8202 	ff_accuracy_layer_2: 0.9666 	classification_loss: 0.0943 	classification_accuracy: 0.9700 	
+Epoch 8 	train 	 	Time: 0:00:04.336115 	Loss: 4.0096 	Peer Normalization: 0.5370 	loss_layer_0: 1.1131 	ff_accuracy_layer_0: 0.9650 	loss_layer_1: 1.1024 	ff_accuracy_layer_1: 0.9793 	loss_layer_2: 1.7083 	ff_accuracy_layer_2: 0.9742 	classification_loss: 0.0698 	classification_accuracy: 0.9776 	
+Epoch 9 	train 	 	Time: 0:00:04.327169 	Loss: 2.7012 	Peer Normalization: 0.6070 	loss_layer_0: 0.7597 	ff_accuracy_layer_0: 0.9731 	loss_layer_1: 0.7497 	ff_accuracy_layer_1: 0.9833 	loss_layer_2: 1.1138 	ff_accuracy_layer_2: 0.9783 	classification_loss: 0.0598 	classification_accuracy: 0.9810 	
+val
+val 	 	Time: 0:00:01.391907 	Loss: 0.0904 	classification_loss: 0.0904 	classification_accuracy: 0.9749 	
+test
+test 	 	Time: 0:00:01.306820 	Loss: 0.0889 	classification_loss: 0.0889 	classification_accuracy: 0.9729 	
