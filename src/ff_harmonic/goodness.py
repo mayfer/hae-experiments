@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+import torch.nn.functional as F
+
+GoodnessName = Literal["energy", "ratio_harmony", "plomp_levelt", "spectral", "hybrid"]
+
+
+@dataclass
+class GoodnessConfig:
+    name: GoodnessName = "energy"
+    ratio_weight: float = 0.3
+    plomp_weight: float = 0.3
+    spectral_weight: float = 0.4
+    top_k: int = 24
+    ratio_targets: tuple[float, ...] = (1.0, 1.5, 2.0, 2.5, 3.0)
+    normalize: bool = False
+    target_mean: float = 2.0
+    target_std: float = 1.0
+
+
+def energy_goodness(h: torch.Tensor) -> torch.Tensor:
+    return h.pow(2).mean(dim=-1)
+
+
+def _spectrum(h: torch.Tensor) -> torch.Tensor:
+    # Treat hidden activations as a 1D signal and map to non-negative amplitudes.
+    spec = torch.fft.rfft(h, dim=-1).abs()
+    return spec + 1e-8
+
+
+def _topk_bins(spec: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    k = max(2, min(k, spec.size(-1)))
+    amps, idx = torch.topk(spec, k=k, dim=-1)
+    return idx.float() + 1.0, amps
+
+
+def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    spec = _spectrum(h)
+    freqs, amps = _topk_bins(spec, cfg.top_k)
+    targets = torch.tensor(cfg.ratio_targets, device=h.device, dtype=h.dtype)
+
+    f1 = freqs.unsqueeze(2)
+    f2 = freqs.unsqueeze(1)
+    ratio = torch.maximum(f1, f2) / torch.minimum(f1, f2).clamp_min(1e-6)
+    ratio_dist = (ratio.unsqueeze(-1) - targets.view(1, 1, 1, -1)).abs()
+    nearest = ratio_dist.min(dim=-1).values
+
+    weights = amps.unsqueeze(2) * amps.unsqueeze(1)
+    weighted_dist = (nearest * weights).sum(dim=(1, 2)) / weights.sum(dim=(1, 2)).clamp_min(1e-6)
+    return -weighted_dist
+
+
+def plomp_levelt_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    spec = _spectrum(h)
+    freqs, amps = _topk_bins(spec, cfg.top_k)
+
+    f1 = freqs.unsqueeze(2)
+    f2 = freqs.unsqueeze(1)
+    a1 = amps.unsqueeze(2)
+    a2 = amps.unsqueeze(1)
+
+    cb = 1.72 * ((f1 + f2) * 0.5) * 1e-3
+    s = (f2 - f1).abs() / cb.clamp_min(1e-6)
+    d = torch.exp(-3.5 * s) - torch.exp(-5.75 * s)
+    dissonance = d * a1 * a2
+    # FF "goodness" should be higher for positive samples.
+    return -dissonance.mean(dim=(1, 2))
+
+
+def spectral_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    spec = _spectrum(h)
+    bins = torch.arange(spec.size(-1), device=h.device, dtype=h.dtype)
+    fundamental = torch.argmax(spec, dim=-1, keepdim=True).float().clamp_min(1.0)
+    harmonic_numbers = (bins.view(1, -1) / fundamental).round().clamp_min(1.0)
+    harmonic_template = 1.0 / harmonic_numbers
+    harmonic_template = harmonic_template / harmonic_template.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    spec_norm = spec / spec.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    return (spec_norm * harmonic_template).sum(dim=-1)
+
+
+def harmonic_hybrid_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    ratio = ratio_harmony_goodness(h, cfg)
+    plomp = plomp_levelt_goodness(h, cfg)
+    spectral = spectral_harmony_goodness(h, cfg)
+    return (
+        cfg.ratio_weight * ratio
+        + cfg.plomp_weight * plomp
+        + cfg.spectral_weight * spectral
+    )
+
+
+def normalize_goodness_pair(
+    g_pos: torch.Tensor, g_neg: torch.Tensor, cfg: GoodnessConfig
+) -> tuple[torch.Tensor, torch.Tensor]:
+    all_g = torch.cat([g_pos, g_neg], dim=0)
+    mean = all_g.mean()
+    std = all_g.std(unbiased=False).clamp_min(1e-6)
+    g_pos_n = ((g_pos - mean) / std) * cfg.target_std + cfg.target_mean
+    g_neg_n = ((g_neg - mean) / std) * cfg.target_std + cfg.target_mean
+    return g_pos_n, g_neg_n
+
+
+def compute_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+    if cfg.name == "energy":
+        g = energy_goodness(h)
+    elif cfg.name == "ratio_harmony":
+        g = ratio_harmony_goodness(h, cfg)
+    elif cfg.name == "plomp_levelt":
+        g = plomp_levelt_goodness(h, cfg)
+    elif cfg.name == "spectral":
+        g = spectral_harmony_goodness(h, cfg)
+    elif cfg.name == "hybrid":
+        g = harmonic_hybrid_goodness(h, cfg)
+    else:
+        raise ValueError(f"Unknown goodness function: {cfg.name}")
+    return g
+
+
+def ff_local_loss(
+    g_pos: torch.Tensor, g_neg: torch.Tensor, threshold: float
+) -> torch.Tensor:
+    # Standard FF logistic-style separation objective.
+    pos_term = F.softplus(-(g_pos - threshold))
+    neg_term = F.softplus(g_neg - threshold)
+    return (pos_term + neg_term).mean()
