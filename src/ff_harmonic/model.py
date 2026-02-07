@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -21,9 +23,33 @@ class FFHiddenLayer(nn.Module):
         self.linear = nn.Linear(in_dim, out_dim)
         self.goodness_cfg = goodness_cfg
 
+        if goodness_cfg.learnable_frequencies:
+            # Log-spaced from 55 Hz (A1) to ~7040 Hz (A8), 7 octaves
+            log_lo = math.log(55.0)
+            log_hi = math.log(7040.0)
+            init = torch.linspace(log_lo, log_hi, out_dim)
+            self.log_freqs = nn.Parameter(init)
+        else:
+            self.log_freqs = None
+
+    @property
+    def freqs(self) -> torch.Tensor | None:
+        if self.log_freqs is None:
+            return None
+        return self.log_freqs.exp()
+
+    def _energy_cap(self, h: torch.Tensor) -> torch.Tensor:
+        max_e = self.goodness_cfg.max_energy
+        if max_e == float("inf"):
+            return h
+        energy = h.pow(2).sum(dim=-1, keepdim=True)
+        scale = (max_e / energy.clamp_min(1e-8)).sqrt().clamp_max(1.0)
+        return h * scale
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x / (x.norm(dim=1, keepdim=True).clamp_min(1e-6))
-        return F.relu(self.linear(x))
+        h = F.relu(self.linear(x))
+        return self._energy_cap(h)
 
     def train_step(
         self,
@@ -35,8 +61,9 @@ class FFHiddenLayer(nn.Module):
         self.train()
         h_pos = self.forward(x_pos)
         h_neg = self.forward(x_neg)
-        g_pos = compute_goodness(h_pos, self.goodness_cfg)
-        g_neg = compute_goodness(h_neg, self.goodness_cfg)
+        freqs = self.freqs
+        g_pos = compute_goodness(h_pos, self.goodness_cfg, learned_freqs=freqs)
+        g_neg = compute_goodness(h_neg, self.goodness_cfg, learned_freqs=freqs)
         if self.goodness_cfg.normalize:
             g_pos, g_neg = normalize_goodness_pair(g_pos, g_neg, self.goodness_cfg)
         loss = ff_local_loss(g_pos, g_neg, threshold=cfg.threshold)

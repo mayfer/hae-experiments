@@ -45,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--normalize-goodness", action="store_true")
     p.add_argument("--target-mean", type=float, default=2.0)
     p.add_argument("--target-std", type=float, default=1.0)
+    p.add_argument("--learnable-frequencies", action="store_true")
+    p.add_argument("--max-energy", type=float, default=float("inf"))
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval-batches", type=int, default=100)
@@ -66,8 +68,8 @@ def global_train_step(
     g_pos = torch.zeros(x_pos.size(0), device=x_pos.device)
     g_neg = torch.zeros(x_neg.size(0), device=x_neg.device)
     for layer, a_pos, a_neg in zip(net.layers, acts_pos, acts_neg):
-        g_pos = g_pos + compute_goodness(a_pos, layer.goodness_cfg)
-        g_neg = g_neg + compute_goodness(a_neg, layer.goodness_cfg)
+        g_pos = g_pos + compute_goodness(a_pos, layer.goodness_cfg, learned_freqs=layer.freqs)
+        g_neg = g_neg + compute_goodness(a_neg, layer.goodness_cfg, learned_freqs=layer.freqs)
     if net.layers[0].goodness_cfg.normalize:
         g_pos, g_neg = normalize_goodness_pair(g_pos, g_neg, net.layers[0].goodness_cfg)
     loss = ff_local_loss(g_pos, g_neg, cfg.threshold)
@@ -87,7 +89,7 @@ def predict_labels(net: FFNetwork, x: torch.Tensor, n_classes: int = 10) -> torc
         total_goodness = torch.zeros(x.size(0), device=x.device)
         for layer in net.layers:
             h = layer(h)
-            total_goodness += compute_goodness(h, layer.goodness_cfg)
+            total_goodness += compute_goodness(h, layer.goodness_cfg, learned_freqs=layer.freqs)
         scores.append(total_goodness.unsqueeze(1))
     score_mat = torch.cat(scores, dim=1)
     return score_mat.argmax(dim=1)
@@ -131,6 +133,8 @@ def main() -> None:
         normalize=args.normalize_goodness,
         target_mean=args.target_mean,
         target_std=args.target_std,
+        learnable_frequencies=args.learnable_frequencies,
+        max_energy=args.max_energy,
     )
     ff_cfg = FFTrainConfig(threshold=args.threshold, lr=args.lr)
     dims = [28 * 28] + args.hidden_dims

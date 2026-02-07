@@ -39,6 +39,8 @@ class GoodnessConfig:
     wrap_frequencies: bool = True
     min_frequency_hz: float = 55.0
     max_frequency_hz: float = 20000.0
+    learnable_frequencies: bool = False
+    max_energy: float = float("inf")
 
 
 def energy_goodness(h: torch.Tensor) -> torch.Tensor:
@@ -55,6 +57,14 @@ def _topk_bins(spec: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     k = max(2, min(k, spec.size(-1)))
     amps, idx = torch.topk(spec, k=k, dim=-1)
     return idx.float() + 1.0, amps
+
+
+def _topk_learned(h: torch.Tensor, freqs: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select top-k neurons by activation amplitude, return their (learned freqs, amps)."""
+    k = max(2, min(k, h.size(-1)))
+    amps, idx = torch.topk(h, k=k, dim=-1)  # h is post-ReLU, non-negative
+    topk_freqs = freqs[idx]  # (batch, k)
+    return topk_freqs, amps
 
 
 def _bin_indices_to_frequencies(bin_idx: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
@@ -101,10 +111,13 @@ def wrap_frequencies_to_audible(
     return wrapped
 
 
-def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
-    spec = _spectrum(h)
-    bins, amps = _topk_bins(spec, cfg.top_k)
-    freqs = _bin_indices_to_frequencies(bins, cfg)
+def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
+    if learned_freqs is not None:
+        freqs, amps = _topk_learned(h, learned_freqs, cfg.top_k)
+    else:
+        spec = _spectrum(h)
+        bins, amps = _topk_bins(spec, cfg.top_k)
+        freqs = _bin_indices_to_frequencies(bins, cfg)
     targets = torch.tensor(cfg.ratio_targets, device=h.device, dtype=h.dtype)
 
     f1 = freqs.unsqueeze(2)
@@ -118,10 +131,13 @@ def ratio_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor
     return -weighted_dist
 
 
-def plomp_levelt_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
-    spec = _spectrum(h)
-    bins, amps = _topk_bins(spec, cfg.top_k)
-    freqs = _bin_indices_to_frequencies(bins, cfg)
+def plomp_levelt_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
+    if learned_freqs is not None:
+        freqs, amps = _topk_learned(h, learned_freqs, cfg.top_k)
+    else:
+        spec = _spectrum(h)
+        bins, amps = _topk_bins(spec, cfg.top_k)
+        freqs = _bin_indices_to_frequencies(bins, cfg)
 
     f1 = freqs.unsqueeze(2)
     f2 = freqs.unsqueeze(1)
@@ -136,21 +152,36 @@ def plomp_levelt_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
     return -dissonance.mean(dim=(1, 2))
 
 
-def spectral_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
-    spec = _spectrum(h)
-    bins = torch.arange(spec.size(-1), device=h.device, dtype=h.dtype)
-    fundamental = torch.argmax(spec, dim=-1, keepdim=True).float().clamp_min(1.0)
-    harmonic_numbers = (bins.view(1, -1) / fundamental).round().clamp_min(1.0)
-    harmonic_template = 1.0 / harmonic_numbers
-    harmonic_template = harmonic_template / harmonic_template.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    spec_norm = spec / spec.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    return (spec_norm * harmonic_template).sum(dim=-1)
+def spectral_harmony_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
+    if learned_freqs is not None:
+        # With learned freqs: find fundamental as freq of strongest neuron,
+        # then measure how well other freqs fit integer multiples of it.
+        freqs, amps = _topk_learned(h, learned_freqs, cfg.top_k)
+        # Fundamental = freq of the loudest component
+        max_idx = amps.argmax(dim=-1, keepdim=True)  # (batch, 1)
+        f0 = freqs.gather(-1, max_idx).clamp_min(1.0)  # (batch, 1)
+        # Harmonic number for each component: round(f / f0), clamp to >= 1
+        harmonic_n = (freqs / f0).round().clamp_min(1.0)
+        # Template: amplitude falls as 1/n
+        template = 1.0 / harmonic_n
+        template = template / template.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        amps_norm = amps / amps.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        return (amps_norm * template).sum(dim=-1)
+    else:
+        spec = _spectrum(h)
+        bins = torch.arange(spec.size(-1), device=h.device, dtype=h.dtype)
+        fundamental = torch.argmax(spec, dim=-1, keepdim=True).float().clamp_min(1.0)
+        harmonic_numbers = (bins.view(1, -1) / fundamental).round().clamp_min(1.0)
+        harmonic_template = 1.0 / harmonic_numbers
+        harmonic_template = harmonic_template / harmonic_template.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        spec_norm = spec / spec.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        return (spec_norm * harmonic_template).sum(dim=-1)
 
 
-def harmonic_hybrid_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
-    ratio = ratio_harmony_goodness(h, cfg)
-    plomp = plomp_levelt_goodness(h, cfg)
-    spectral = spectral_harmony_goodness(h, cfg)
+def harmonic_hybrid_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
+    ratio = ratio_harmony_goodness(h, cfg, learned_freqs)
+    plomp = plomp_levelt_goodness(h, cfg, learned_freqs)
+    spectral = spectral_harmony_goodness(h, cfg, learned_freqs)
     return (
         cfg.ratio_weight * ratio
         + cfg.plomp_weight * plomp
@@ -169,17 +200,17 @@ def normalize_goodness_pair(
     return g_pos_n, g_neg_n
 
 
-def compute_goodness(h: torch.Tensor, cfg: GoodnessConfig) -> torch.Tensor:
+def compute_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
     if cfg.name == "energy":
         g = energy_goodness(h)
     elif cfg.name == "ratio_harmony":
-        g = ratio_harmony_goodness(h, cfg)
+        g = ratio_harmony_goodness(h, cfg, learned_freqs)
     elif cfg.name == "plomp_levelt":
-        g = plomp_levelt_goodness(h, cfg)
+        g = plomp_levelt_goodness(h, cfg, learned_freqs)
     elif cfg.name == "spectral":
-        g = spectral_harmony_goodness(h, cfg)
+        g = spectral_harmony_goodness(h, cfg, learned_freqs)
     elif cfg.name == "hybrid":
-        g = harmonic_hybrid_goodness(h, cfg)
+        g = harmonic_hybrid_goodness(h, cfg, learned_freqs)
     else:
         raise ValueError(f"Unknown goodness function: {cfg.name}")
     return g

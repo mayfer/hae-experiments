@@ -35,10 +35,10 @@ def overlay_label(x: torch.Tensor, y: torch.Tensor, n_classes: int = 10) -> torc
 def resolve_device(device_arg: str) -> torch.device:
     if device_arg != "auto":
         return torch.device(device_arg)
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
     return torch.device("cpu")
 
 
@@ -176,6 +176,8 @@ def main() -> None:
         normalize=bool(cfg.get("normalize_goodness", True)),
         target_mean=float(cfg.get("target_mean", 2.0)),
         target_std=float(cfg.get("target_std", 1.0)),
+        learnable_frequencies=bool(cfg.get("learnable_frequencies", False)),
+        max_energy=float(cfg.get("max_energy", float("inf"))),
     )
     net = FFNetwork(dims=dims, goodness_cfg=goodness_cfg).to(device)
     net.load_state_dict(state_dict)

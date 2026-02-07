@@ -39,10 +39,10 @@ def make_negative_labels(y: torch.Tensor, n_classes: int = 10) -> torch.Tensor:
 def resolve_device(device_arg: str) -> torch.device:
     if device_arg != "auto":
         return torch.device(device_arg)
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
     return torch.device("cpu")
 
 
@@ -103,7 +103,7 @@ def run_harmonicity_probe(
         for kind, lbl in specs:
             x_in = overlay_label(x.unsqueeze(0), lbl)
             act = final_layer_activation(net, x_in).squeeze(0)
-            g = float(compute_goodness(act.unsqueeze(0), net.layers[-1].goodness_cfg).item())
+            g = float(compute_goodness(act.unsqueeze(0), net.layers[-1].goodness_cfg, learned_freqs=net.layers[-1].freqs).item())
             spec = torch.fft.rfft(act, dim=-1).abs()
             amps, idxs = torch.topk(spec, k=min(top_k, spec.numel()), dim=-1)
             bins = (idxs.float() + 1.0).detach().cpu().numpy()
@@ -178,6 +178,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--normalize-goodness", action="store_true")
     p.add_argument("--target-mean", type=float, default=2.0)
     p.add_argument("--target-std", type=float, default=1.0)
+    p.add_argument("--learnable-frequencies", action="store_true")
+    p.add_argument("--max-energy", type=float, default=float("inf"))
 
     p.add_argument("--eval-every-epochs", type=int, default=1)
     p.add_argument("--eval-batches", type=int, default=100000)
@@ -260,6 +262,8 @@ def main() -> None:
         normalize=args.normalize_goodness,
         target_mean=args.target_mean,
         target_std=args.target_std,
+        learnable_frequencies=args.learnable_frequencies,
+        max_energy=args.max_energy,
     )
     ff_cfg = FFTrainConfig(threshold=args.threshold, lr=args.lr)
     dims = [28 * 28] + args.hidden_dims
