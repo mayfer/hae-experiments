@@ -41,6 +41,7 @@ class GoodnessConfig:
     max_frequency_hz: float = 20000.0
     learnable_frequencies: bool = False
     max_energy: float = float("inf")
+    low_freq_weight: float = 0.0  # weight for low-frequency bias bonus
 
 
 def energy_goodness(h: torch.Tensor) -> torch.Tensor:
@@ -200,6 +201,24 @@ def normalize_goodness_pair(
     return g_pos_n, g_neg_n
 
 
+def _low_freq_bonus(
+    h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Compute bonus that rewards spectral energy in low FFT bins.
+
+    Works in FFT space: computes |FFT(h)|^2, weights each bin by a
+    decay that favors low frequencies (bin 0 = weight 1, last bin = 0),
+    and returns the weighted spectral energy. This directly biases the
+    network toward producing activations whose dominant frequencies
+    are low.
+    """
+    spec = torch.fft.rfft(h, dim=-1).abs().pow(2)  # (batch, n_bins)
+    n_bins = spec.size(-1)
+    # Linear decay: w=1.0 at bin 0 (DC/lowest), w=0.0 at last bin
+    w = torch.linspace(1.0, 0.0, n_bins, device=h.device, dtype=h.dtype)
+    return (w * spec).mean(dim=-1)
+
+
 def compute_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.Tensor | None = None) -> torch.Tensor:
     if cfg.name == "energy":
         g = energy_goodness(h)
@@ -213,6 +232,8 @@ def compute_goodness(h: torch.Tensor, cfg: GoodnessConfig, learned_freqs: torch.
         g = harmonic_hybrid_goodness(h, cfg, learned_freqs)
     else:
         raise ValueError(f"Unknown goodness function: {cfg.name}")
+    if cfg.low_freq_weight > 0:
+        g = g + cfg.low_freq_weight * _low_freq_bonus(h, cfg, learned_freqs)
     return g
 
 

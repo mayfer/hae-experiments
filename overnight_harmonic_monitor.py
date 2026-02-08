@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
 from ff_harmonic.goodness import GoodnessConfig, compute_goodness
+from ff_harmonic.invalid_digits import InvalidDigitGenerator
 from ff_harmonic.model import FFNetwork, FFTrainConfig
 from train_mnist import evaluate
 
@@ -175,11 +176,13 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--goodness", type=str, default="hybrid")
     p.add_argument("--top-k", type=int, default=24)
-    p.add_argument("--normalize-goodness", action="store_true")
+    p.add_argument("--normalize-goodness", action="store_true", default=True)
+    p.add_argument("--no-normalize-goodness", action="store_false", dest="normalize_goodness")
     p.add_argument("--target-mean", type=float, default=2.0)
     p.add_argument("--target-std", type=float, default=1.0)
     p.add_argument("--learnable-frequencies", action="store_true")
     p.add_argument("--max-energy", type=float, default=float("inf"))
+    p.add_argument("--low-freq-weight", type=float, default=0.0)
 
     p.add_argument("--eval-every-epochs", type=int, default=1)
     p.add_argument("--eval-batches", type=int, default=100000)
@@ -188,6 +191,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--probe-size", type=int, default=10)
     p.add_argument("--probe-seed", type=int, default=7)
     p.add_argument("--auto-resume", type=str, choices=["ask", "yes", "no"], default="ask")
+    p.add_argument("--invalid-digit-training", action="store_true")
+    p.add_argument("--invalid-digit-threshold", type=float, default=None)
+    p.add_argument("--noise-training", action="store_true")
+    p.add_argument("--noise-threshold", type=float, default=None)
     return p.parse_args()
 
 
@@ -264,11 +271,26 @@ def main() -> None:
         target_std=args.target_std,
         learnable_frequencies=args.learnable_frequencies,
         max_energy=args.max_energy,
+        low_freq_weight=args.low_freq_weight,
     )
     ff_cfg = FFTrainConfig(threshold=args.threshold, lr=args.lr)
     dims = [28 * 28] + args.hidden_dims
     net = FFNetwork(dims=dims, goodness_cfg=goodness_cfg).to(device)
     opts = [torch.optim.Adam(layer.parameters(), lr=ff_cfg.lr) for layer in net.layers]
+
+    invalid_gen = None
+    inv_threshold = args.invalid_digit_threshold if args.invalid_digit_threshold is not None else args.threshold
+    if args.invalid_digit_training:
+        invalid_gen = InvalidDigitGenerator(train_ds)
+        inv_cfg = FFTrainConfig(threshold=inv_threshold, lr=args.lr)
+
+    noise_training = args.noise_training
+    noise_threshold = args.noise_threshold if args.noise_threshold is not None else args.threshold
+    if noise_training:
+        noise_cfg = FFTrainConfig(threshold=noise_threshold, lr=args.lr)
+        if invalid_gen is None:
+            invalid_gen = InvalidDigitGenerator(train_ds)
+            inv_cfg = FFTrainConfig(threshold=inv_threshold, lr=args.lr)
 
     run_meta = {
         "seed": args.seed,
@@ -310,6 +332,12 @@ def main() -> None:
         running_loss = 0.0
         running_pos = 0.0
         running_neg = 0.0
+        inv_running_loss = 0.0
+        inv_running_pos = 0.0
+        inv_running_neg = 0.0
+        noise_running_loss = 0.0
+        noise_running_pos = 0.0
+        noise_running_neg = 0.0
         count = 0
 
         for x, y in train_loader:
@@ -336,6 +364,57 @@ def main() -> None:
             running_loss += sum(layer_losses) / len(layer_losses)
             running_pos += sum(layer_pos) / len(layer_pos)
             running_neg += sum(layer_neg) / len(layer_neg)
+
+            # --- Invalid digit training step ---
+            if invalid_gen is not None:
+                batch_size = x.size(0)
+                x_inv_pos = x  # real MNIST images, NO overlay
+                x_inv_neg = invalid_gen.generate_batch(batch_size, device)
+
+                h_inv_pos = x_inv_pos
+                h_inv_neg = x_inv_neg
+                inv_layer_losses = []
+                inv_layer_pos = []
+                inv_layer_neg = []
+                for layer, opt in zip(net.layers, opts):
+                    loss_i, gp_i, gn_i = layer.train_step(
+                        h_inv_pos, h_inv_neg, opt, inv_cfg
+                    )
+                    inv_layer_losses.append(loss_i)
+                    inv_layer_pos.append(gp_i)
+                    inv_layer_neg.append(gn_i)
+                    with torch.no_grad():
+                        h_inv_pos = layer(h_inv_pos).detach()
+                        h_inv_neg = layer(h_inv_neg).detach()
+                inv_running_loss += sum(inv_layer_losses) / len(inv_layer_losses)
+                inv_running_pos += sum(inv_layer_pos) / len(inv_layer_pos)
+                inv_running_neg += sum(inv_layer_neg) / len(inv_layer_neg)
+
+            # --- Noise training step: invalid > noise ---
+            if noise_training:
+                batch_size = x.size(0)
+                x_noise_pos = invalid_gen.generate_batch(batch_size, device)
+                x_noise_neg = torch.rand(batch_size, 784, device=device)
+
+                h_n_pos = x_noise_pos
+                h_n_neg = x_noise_neg
+                n_layer_losses = []
+                n_layer_pos = []
+                n_layer_neg = []
+                for layer, opt in zip(net.layers, opts):
+                    loss_n, gp_n, gn_n = layer.train_step(
+                        h_n_pos, h_n_neg, opt, noise_cfg
+                    )
+                    n_layer_losses.append(loss_n)
+                    n_layer_pos.append(gp_n)
+                    n_layer_neg.append(gn_n)
+                    with torch.no_grad():
+                        h_n_pos = layer(h_n_pos).detach()
+                        h_n_neg = layer(h_n_neg).detach()
+                noise_running_loss += sum(n_layer_losses) / len(n_layer_losses)
+                noise_running_pos += sum(n_layer_pos) / len(n_layer_pos)
+                noise_running_neg += sum(n_layer_neg) / len(n_layer_neg)
+
             count += 1
 
         elapsed_seconds = resume_elapsed_seconds + (time.time() - start)
@@ -347,17 +426,30 @@ def main() -> None:
             "g_pos": running_pos / max(1, count),
             "g_neg": running_neg / max(1, count),
         }
+        if args.invalid_digit_training:
+            rec["inv_loss"] = inv_running_loss / max(1, count)
+            rec["inv_g_pos"] = inv_running_pos / max(1, count)
+            rec["inv_g_neg"] = inv_running_neg / max(1, count)
+        if noise_training:
+            rec["noise_loss"] = noise_running_loss / max(1, count)
+            rec["noise_g_pos"] = noise_running_pos / max(1, count)
+            rec["noise_g_neg"] = noise_running_neg / max(1, count)
         if epoch % args.eval_every_epochs == 0:
             rec["test_acc"] = evaluate(net, test_loader, device, max_batches=args.eval_batches)
 
         with epoch_log.open("a") as f:
             f.write(json.dumps(rec) + "\n")
-        print(
+        line = (
             f"[epoch={epoch}] loss={rec['loss']:.4f} g_pos={rec['g_pos']:.4f} "
             f"g_neg={rec['g_neg']:.4f} "
             + (f"test_acc={rec['test_acc']:.2f}% " if "test_acc" in rec else "")
             + f"elapsed_min={elapsed_min:.1f}"
         )
+        if args.invalid_digit_training:
+            line += f" | inv={rec['inv_loss']:.4f}"
+        if noise_training:
+            line += f" | nz={rec['noise_loss']:.4f}"
+        print(line)
 
         need_epoch_analysis = args.analysis_every_epochs > 0 and epoch % args.analysis_every_epochs == 0
         need_time_analysis = False

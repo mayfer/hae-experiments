@@ -18,6 +18,7 @@ from ff_harmonic.goodness import (
     compute_goodness,
     wrap_frequencies_to_audible,
 )
+from ff_harmonic.invalid_digits import InvalidDigitGenerator
 from ff_harmonic.model import FFNetwork
 
 
@@ -150,6 +151,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sample-rate", type=int, default=44100)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--invalid-digits", action="store_true",
+                   help="Also render audio for invalid (corrupted) digit inputs")
+    p.add_argument("--noise", action="store_true",
+                   help="Also render audio for pure random noise inputs")
     return p.parse_args()
 
 
@@ -188,9 +193,51 @@ def main() -> None:
 
     transform = transforms.Compose([transforms.ToTensor(), transforms.Lambda(flatten_tensor)])
     test_ds = datasets.MNIST(root="./data", train=False, transform=transform, download=True)
+    train_ds = datasets.MNIST(root="./data", train=True, transform=transform, download=True)
     rng = random.Random(123)
     selected = list(range(args.n_examples))
     records = []
+
+    def _render_example(x_in: torch.Tensor, stem: str, kind: str,
+                        meta: dict) -> dict:
+        """Render audio + image + json for a single input tensor."""
+        acts = [a.squeeze(0) for a in all_layer_activations(net, x_in)]
+        layer_goodness = [
+            float(compute_goodness(a.unsqueeze(0), layer.goodness_cfg).item())
+            for a, layer in zip(acts, net.layers)
+        ]
+        goodness = float(sum(layer_goodness))
+        components = [extract_frequency_components(a, top_k=args.top_k) for a in acts]
+        audio, freqs_hz = synthesize_audio_from_components(
+            components=components,
+            goodness_cfg=net.layers[-1].goodness_cfg,
+            duration_sec=args.duration_sec,
+            sample_rate=args.sample_rate,
+        )
+        img = out_dir / f"{stem}.png"
+        wav = out_dir / f"{stem}.wav"
+        js = out_dir / f"{stem}.json"
+        save_image(img, x_in.squeeze(0))
+        save_wav(wav, audio, args.sample_rate)
+        payload = {
+            **meta,
+            "kind": kind,
+            "checkpoint": str(ckpt_path),
+            "goodness_global": goodness,
+            "goodness_by_layer": layer_goodness,
+            "audio_seconds": float(args.duration_sec),
+            "audio_sample_rate_hz": int(args.sample_rate),
+            "per_layer_top_k_bins": [[float(v) for v in bins.tolist()] for bins, _, _ in components],
+            "per_layer_top_k_amplitudes": [[float(v) for v in amps.tolist()] for _, amps, _ in components],
+            "audio_frequencies_hz": [float(v) for v in freqs_hz],
+            "raw_activations_by_layer": [
+                [float(v) for v in a.detach().cpu().tolist()] for a in acts
+            ],
+            "image_file": img.name,
+            "audio_file": wav.name,
+        }
+        js.write_text(json.dumps(payload, indent=2))
+        return payload
 
     for i, idx in enumerate(selected):
         x, y = test_ds[idx]
@@ -199,45 +246,27 @@ def main() -> None:
         y_wrong = torch.tensor([rng.choice([c for c in range(10) if c != y])], dtype=torch.long, device=device)
         for kind, lbl in [("good", y_true), ("bad", y_wrong)]:
             x_in = overlay_label(x.unsqueeze(0), lbl)
-            acts = [a.squeeze(0) for a in all_layer_activations(net, x_in)]
-            layer_goodness = [
-                float(compute_goodness(a.unsqueeze(0), layer.goodness_cfg).item())
-                for a, layer in zip(acts, net.layers)
-            ]
-            goodness = float(sum(layer_goodness))
-            components = [extract_frequency_components(a, top_k=args.top_k) for a in acts]
-            audio, freqs_hz = synthesize_audio_from_components(
-                components=components,
-                goodness_cfg=net.layers[-1].goodness_cfg,
-                duration_sec=args.duration_sec,
-                sample_rate=args.sample_rate,
-            )
-            stem = f"example_{i:02d}_{kind}"
-            img = out_dir / f"{stem}.png"
-            wav = out_dir / f"{stem}.wav"
-            js = out_dir / f"{stem}.json"
-            save_image(img, x_in.squeeze(0))
-            save_wav(wav, audio, args.sample_rate)
-            payload = {
-                "index": idx,
-                "kind": kind,
-                "true_label": int(y),
-                "input_label": int(lbl.item()),
-                "checkpoint": str(ckpt_path),
-                "goodness_global": goodness,
-                "goodness_by_layer": layer_goodness,
-                "audio_seconds": float(args.duration_sec),
-                "audio_sample_rate_hz": int(args.sample_rate),
-                "per_layer_top_k_bins": [[float(v) for v in bins.tolist()] for bins, _, _ in components],
-                "per_layer_top_k_amplitudes": [[float(v) for v in amps.tolist()] for _, amps, _ in components],
-                "audio_frequencies_hz": [float(v) for v in freqs_hz],
-                "raw_activations_by_layer": [
-                    [float(v) for v in a.detach().cpu().tolist()] for a in acts
-                ],
-                "image_file": img.name,
-                "audio_file": wav.name,
-            }
-            js.write_text(json.dumps(payload, indent=2))
+            meta = {"index": idx, "true_label": int(y), "input_label": int(lbl.item())}
+            payload = _render_example(x_in, f"example_{i:02d}_{kind}", kind, meta)
+            records.append(payload)
+
+    if args.invalid_digits:
+        invalid_gen = InvalidDigitGenerator(train_ds)
+        for strategy in ["overlap", "flip", "crop_shift", "noise_patch"]:
+            batch = getattr(invalid_gen, f"_{strategy}")(args.n_examples, device)
+            for i in range(args.n_examples):
+                x_inv = batch[i].unsqueeze(0)
+                kind = f"invalid_{strategy}"
+                meta = {"index": i, "corruption": strategy}
+                stem = f"invalid_{strategy}_{i:02d}"
+                payload = _render_example(x_inv, stem, kind, meta)
+                records.append(payload)
+
+    if args.noise:
+        for i in range(args.n_examples):
+            x_noise = torch.rand(1, 784, device=device)
+            meta = {"index": i, "corruption": "pure_noise"}
+            payload = _render_example(x_noise, f"noise_{i:02d}", "noise", meta)
             records.append(payload)
 
     manifest = {
